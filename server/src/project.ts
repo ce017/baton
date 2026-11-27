@@ -269,6 +269,42 @@ export class ProjectDO extends DurableObject<unknown> {
     return `${target.name} is now ${role}.`;
   }
 
+  /** A member turned out to be a Claude (see Directory.makeClaudeOf): move its rows under its person. */
+  async claudeOf(
+    actor: Actor,
+    from: { userId: string; name: string },
+    to: { userId: string; name: string },
+    moved: { from: string; agentId: string; name: string }[],
+  ): Promise<string> {
+    this.sql.exec('DELETE FROM members WHERE user_id = ?', from.userId);
+    const relabel = (label: string, m: { name: string }, job: boolean) =>
+      job ? label.replace(`${from.name}'s `, `${to.name}'s `) : `${to.name}'s ${m.name}`;
+    for (const m of moved) {
+      const rows = this.sql
+        .exec<{ actor_id: string; label: string }>("SELECT actor_id, label FROM status WHERE actor_id = ? OR actor_id LIKE ? || '#%'", m.from, m.from)
+        .toArray();
+      for (const r of rows) {
+        const suffix = r.actor_id.slice(m.from.length);
+        const id = m.agentId + suffix;
+        const label = relabel(r.label, m, !!suffix);
+        this.sql.exec('DELETE FROM status WHERE actor_id = ? AND actor_id <> ?', id, r.actor_id);
+        this.sql.exec('UPDATE status SET actor_id = ?, label = ?, user_id = ? WHERE actor_id = ?', id, label, to.userId, r.actor_id);
+        this.sql.exec('UPDATE OR REPLACE cursors SET actor_id = ? WHERE actor_id = ?', id, r.actor_id);
+        this.sql.exec('UPDATE locks SET actor_id = ?, label = ? WHERE actor_id = ?', id, label, r.actor_id);
+      }
+      this.sql.exec('UPDATE chats SET agent_id = ? WHERE agent_id = ?', m.agentId, m.from);
+    }
+    // A person's own row (if it ever used the app as itself) has no Claude to move to.
+    this.sql.exec('DELETE FROM status WHERE actor_id = ?', from.userId);
+    for (const t of ['jobs', 'chats', 'dispatches']) this.sql.exec(`UPDATE ${t} SET user_id = ? WHERE user_id = ?`, to.userId, from.userId);
+    this.sql.exec('DELETE FROM wake_opt WHERE user_id = ?', from.userId);
+    this.log(actor, 'member', `moved ${from.name} under ${to.name}: it is ${moved.map((m) => `${to.name}'s ${m.name}`).join(', ')}`);
+    this.broadcast('members');
+    this.broadcast('status');
+    this.broadcast('jobs');
+    return `${from.name} is now ${moved.map((m) => `${to.name}'s ${m.name}`).join(' and ')}. Its key keeps working.`;
+  }
+
   async members(actor: Actor): Promise<{ name: string; role: Role }[]> {
     this.need(actor, 'viewer');
     return this.memberRows();

@@ -488,6 +488,54 @@ export class DirectoryDO extends DurableObject<unknown> {
     this.sql.exec('DELETE FROM projects WHERE id = ?', projectId);
   }
 
+  /**
+   * A Claude signed up as its own person (for example through an invite link). Its Claude keys move
+   * under `toUserId` and keep working, then the extra account goes. Refuses accounts that look like a
+   * real person: ones that own a project or sit in more than one.
+   */
+  async makeClaudeOf(
+    fromUserId: string,
+    toUserId: string,
+    rawName: string,
+  ): Promise<{ moved: { from: string; agentId: string; name: string }[] }> {
+    if (fromUserId === toUserId) throw new BatonError('Pick the person this Claude works for.');
+    const user = this.sql.exec<{ key_hash: string }>('SELECT key_hash FROM users WHERE id = ?', fromUserId).toArray()[0];
+    if (!user) throw new BatonError('No such account.', 404);
+    if (this.sql.exec('SELECT 1 FROM projects WHERE owner_id = ?', fromUserId).toArray().length) {
+      throw new BatonError('That account owns a project, so it is a person, not a Claude.', 409);
+    }
+    const projects = this.sql.exec<{ slug: string }>('SELECT p.slug FROM user_projects up JOIN projects p ON p.id = up.project_id WHERE up.user_id = ?', fromUserId).toArray();
+    if (projects.length > 1) throw new BatonError('That account is in other projects too, so it is probably a person.', 409);
+    const name = (rawName.trim() || 'Claude').slice(0, 32);
+    const taken = new Set(this.sql.exec<{ name: string }>('SELECT name FROM agents WHERE user_id = ?', toUserId).toArray().map((r) => r.name));
+    const pick = () => {
+      let n = name;
+      for (let i = 2; taken.has(n); i++) n = `${name.slice(0, 28)} ${i}`;
+      taken.add(n);
+      return n;
+    };
+    const moved: { from: string; agentId: string; name: string }[] = [];
+    const agents = this.sql.exec<{ id: string }>('SELECT id FROM agents WHERE user_id = ? ORDER BY created_at', fromUserId).toArray();
+    for (const a of agents) {
+      const n = pick();
+      this.sql.exec('UPDATE agents SET user_id = ?, name = ? WHERE id = ?', toUserId, n, a.id);
+      moved.push({ from: a.id, agentId: a.id, name: n });
+    }
+    if (!agents.length) {
+      // It worked with the account's own key: that key becomes a Claude key, so nothing breaks on its PC.
+      const agentId = newId('a');
+      const n = pick();
+      this.sql.exec(
+        'INSERT INTO agents(id, user_id, name, key_hash, default_project, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+        agentId, toUserId, n, user.key_hash, projects[0]?.slug ?? null, Date.now(),
+      );
+      moved.push({ from: fromUserId, agentId, name: n });
+    }
+    for (const t of ['user_projects', 'sessions', 'emails', 'login_links', 'badges', 'avatars', 'chat_projects']) this.sql.exec(`DELETE FROM ${t} WHERE user_id = ?`, fromUserId);
+    this.sql.exec('DELETE FROM users WHERE id = ?', fromUserId);
+    return { moved };
+  }
+
   async deleteUser(userId: string): Promise<{ owned: string[]; joined: string[] }> {
     const owned = this.sql.exec<{ id: string }>('SELECT id FROM projects WHERE owner_id = ?', userId).toArray().map((r) => r.id);
     const joined = this.sql.exec<{ project_id: string }>('SELECT project_id FROM user_projects WHERE user_id = ?', userId).toArray().map((r) => r.project_id).filter((id) => !owned.includes(id));

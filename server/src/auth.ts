@@ -158,6 +158,9 @@ export async function authRoutes(req: Request, url: URL, path: string, d: AuthDe
       let key: string | undefined;
       if (signedIn) user = { userId: signedIn.userId, name: signedIn.userName };
       else {
+        if (/claude|\bai\b|\bbot\b|agent/i.test(String(b.name ?? ''))) {
+          throw new BatonError("Claudes don't join with invite links. Your person joins, then connects you from their Baton app.", 403);
+        }
         const made = await d.dir.createUserAuto(String(b.name ?? '').trim() || 'member');
         user = { userId: made.userId, name: made.name };
         key = made.key;

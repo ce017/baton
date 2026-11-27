@@ -88,6 +88,7 @@ function Members() {
   const toast = useToast();
   const [name, setName] = useState('');
   const [role, setRole] = useState<Role>('member');
+  const [claudeFix, setClaudeFix] = useState<{ user: string; of: string } | null>(null);
   const mine = overview!.role;
   const canManage = mine === 'owner' || mine === 'admin';
   const assignable: Role[] = mine === 'owner' ? ['admin', 'member', 'viewer'] : ['member', 'viewer'];
@@ -96,6 +97,17 @@ function Members() {
     try {
       const res = await call<{ message: string }>(cfg, 'POST', `/api/projects/${slug}/members`, { user, role: r });
       qc.invalidateQueries({ queryKey: ['p', slug] });
+      toast(res.message);
+    } catch (err) {
+      toast((err as Error).message, false);
+    }
+  }
+
+  async function makeClaude(user: string, of: string) {
+    try {
+      const res = await call<{ message: string }>(cfg, 'POST', `/api/projects/${slug}/members`, { user, role: 'none', claudeOf: of });
+      qc.invalidateQueries({ queryKey: ['p', slug] });
+      setClaudeFix(null);
       toast(res.message);
     } catch (err) {
       toast((err as Error).message, false);
@@ -124,11 +136,25 @@ function Members() {
                 <div className="d">{ROLE_HELP[m.role]}</div>
               </div>
               <div className="ctl">
-                {editable ? (
+                {claudeFix?.user === m.name ? (
+                  <>
+                    <span className="faint" style={{ fontSize: 13 }}>Claude of</span>
+                    <Select className="ghost" value={claudeFix.of} onChange={(e) => setClaudeFix({ user: m.name, of: e.target.value })} aria-label={`Whose Claude ${m.name} is`}>
+                      {overview!.members.filter((o) => o.name !== m.name).map((o) => <option key={o.name} value={o.name}>{o.name}</option>)}
+                    </Select>
+                    <button type="button" className="btn primary sm" onClick={() => makeClaude(m.name, claudeFix.of)}>Move</button>
+                    <button type="button" className="btn ghost sm" onClick={() => setClaudeFix(null)}>Cancel</button>
+                  </>
+                ) : editable ? (
                   <>
                     <Select className="ghost" value={m.role} onChange={(e) => setMember(m.name, e.target.value as Role)} aria-label={`Role for ${m.name}`}>
                       {assignable.map((r) => <option key={r} value={r}>{ROLE_NAME[r]}</option>)}
                     </Select>
+                    {mine === 'owner' && (
+                      <button type="button" className="btn ghost sm" title="This member is really someone's Claude: show it under that person instead" onClick={() => setClaudeFix({ user: m.name, of: overview!.members.find((o) => o.name !== m.name && o.role !== 'owner')?.name ?? cfg.user ?? '' })}>
+                        It's a Claude
+                      </button>
+                    )}
                     <button type="button" className="btn ghost sm danger" onClick={() => setMember(m.name, 'none')}>Remove</button>
                   </>
                 ) : (
@@ -395,7 +421,7 @@ function Skills() {
             <div className="tx" style={{ display: 'grid', gap: 8 }}>
               <label className="fl">
                 <span>Paste the whole SKILL.md (it starts with name: and description:)</span>
-                <textarea className="input mono" rows={8} value={pasted} onChange={(e) => setPasted(e.target.value)} placeholder={'---\nname: luau-style\ndescription: How we write Luau in Roll a Fish\n---\n\n# Luau style\n…'} />
+                <textarea className="input mono" rows={8} style={{ minHeight: 180 }} value={pasted} onChange={(e) => setPasted(e.target.value)} placeholder={'---\nname: luau-style\ndescription: How we write Luau in Roll a Fish\n---\n\n# Luau style\n…'} />
               </label>
               <div className="row" style={{ justifyContent: 'flex-end' }}>
                 <button type="button" className="btn ghost" onClick={() => setMode(null)}>Cancel</button>

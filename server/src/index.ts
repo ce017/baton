@@ -43,6 +43,13 @@ async function identify(req: Request, env: Env): Promise<Identity> {
   return who;
 }
 
+/** "claude-bubble-ride-pm" → "Bubble Ride PM Claude". */
+function claudeName(account: string): string {
+  const words = account.split(/[-_]+/).filter((w) => w && !/^claude$/i.test(w));
+  const nice = words.map((w) => (w.length <= 2 ? w.toUpperCase() : w[0]!.toUpperCase() + w.slice(1))).join(' ');
+  return nice ? `${nice} Claude`.slice(0, 32) : 'Claude';
+}
+
 function toActor(who: Identity): Actor {
   return { userId: who.userId, userName: who.userName, agentId: who.agentId, agentName: who.agentName };
 }
@@ -356,9 +363,20 @@ async function route(req: Request, env: Env): Promise<Response> {
     }
     if (what === 'members' && method === 'POST') {
       if (who.agentId) throw new BatonError('Only people manage members, not their Claudes.', 403);
-      const b = await body<{ user: string; role: string }>(req);
+      const b = await body<{ user: string; role: string; claudeOf?: string; name?: string }>(req);
       const target = await dir.findUser(b.user ?? '');
       if (!target) throw new BatonError(`No person called "${b.user}" on this server.`, 404);
+      if (b.claudeOf) {
+        // "This member is really a Claude": its keys move under the person it works for.
+        if ((await obj.roleOf(who.userId)) !== 'owner') throw new BatonError('Only the owner can do this.', 403);
+        const owner = await dir.findUser(b.claudeOf);
+        if (!owner || !(await obj.roleOf(owner.userId))) throw new BatonError(`${b.claudeOf} isn't in this project.`, 404);
+        const theirs = await obj.roleOf(target.userId);
+        if (!theirs) throw new BatonError(`${target.name} isn't in this project.`, 404);
+        if (theirs === 'owner') throw new BatonError("The owner can't be turned into a Claude.", 403);
+        const { moved } = await dir.makeClaudeOf(target.userId, owner.userId, b.name?.trim() || claudeName(target.name));
+        return json({ ok: true, message: await obj.claudeOf(actor, target, owner, moved) });
+      }
       const role = b.role === 'none' ? 'none' : isRole(b.role) ? b.role : null;
       if (!role) throw new BatonError('role is admin, member, viewer or none.');
       const msg = await obj.setMember(actor, target, role);
