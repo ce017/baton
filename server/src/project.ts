@@ -109,7 +109,7 @@ export class ProjectDO extends DurableObject<unknown> {
 
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
-    this.sql = ctx.storage.sql;
+    this.sql = this.counted(ctx.storage.sql);
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
       CREATE TABLE IF NOT EXISTS members(
@@ -186,6 +186,65 @@ export class ProjectDO extends DurableObject<unknown> {
     );
     // Pictures pasted into notes, messages and comments, served at /i/<slug>/<id> (the long id is the key).
     this.sql.exec('CREATE TABLE IF NOT EXISTS images(id TEXT PRIMARY KEY, mime TEXT NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL, data BLOB NOT NULL, by_name TEXT NOT NULL, at INTEGER NOT NULL)');
+    // Indexes: Cloudflare bills rows read, and these lookups used to scan whole tables (the
+    // "last edit per Claude" lookup alone read thousands of rows on every app refresh).
+    this.sql.exec(`
+      CREATE INDEX IF NOT EXISTS events_actor_kind ON events(actor_id, kind, seq);
+      CREATE INDEX IF NOT EXISTS messages_from ON messages(from_id, seq);
+      CREATE INDEX IF NOT EXISTS messages_to ON messages(to_id, seq);
+      CREATE INDEX IF NOT EXISTS messages_user_to ON messages(from_user, to_id, seq);
+      CREATE INDEX IF NOT EXISTS comments_target ON comments(target, id);
+      CREATE INDEX IF NOT EXISTS chats_job ON chats(job_id, last_seen);
+      CREATE INDEX IF NOT EXISTS dispatches_job ON dispatches(job_id, created_at);
+      CREATE INDEX IF NOT EXISTS dispatches_user ON dispatches(user_id, created_at);
+      CREATE INDEX IF NOT EXISTS wakes_to ON wakes(to_user, created_at);
+      CREATE INDEX IF NOT EXISTS wakes_from ON wakes(from_user, created_at);
+    `);
+  }
+
+  // ---------------------------------------------------------------- read counter
+  // Cloudflare's free plan caps rows read per day. Every statement's cursor is kept until the
+  // next fold, which adds up its rowsRead per statement, so the admin can see what costs most.
+
+  private reads = new Map<string, { rows: number; calls: number }>();
+  private open: SqlStorageCursor<Record<string, SqlStorageValue>>[] = [];
+  private readsSince = Date.now();
+
+  private counted(sql: SqlStorage): SqlStorage {
+    const exec = sql.exec.bind(sql);
+    const wrapped = Object.create(sql) as SqlStorage;
+    wrapped.exec = ((query: string, ...binds: SqlStorageValue[]) => {
+      const cur = exec(query, ...binds);
+      (cur as unknown as { q: string }).q = query;
+      this.open.push(cur);
+      if (this.open.length > 400) this.foldReads(50);
+      return cur;
+    }) as SqlStorage['exec'];
+    return wrapped;
+  }
+
+  /** Adds up finished cursors (all but the newest `keep`, which may still be iterating). */
+  private foldReads(keep = 0) {
+    const done = this.open.splice(0, Math.max(0, this.open.length - keep));
+    for (const c of done) {
+      const key = ((c as unknown as { q: string }).q || '').replace(/\s+/g, ' ').trim().slice(0, 110);
+      const r = this.reads.get(key) ?? { rows: 0, calls: 0 };
+      r.rows += c.rowsRead;
+      r.calls += 1;
+      this.reads.set(key, r);
+    }
+  }
+
+  /** Admin: rows read per statement since the object woke (or the last reset). */
+  async readStats(reset = false) {
+    this.foldReads();
+    const top = [...this.reads.entries()].map(([q, r]) => ({ q, ...r })).sort((a, b) => b.rows - a.rows);
+    const out = { since: this.readsSince, total: top.reduce((n, r) => n + r.rows, 0), top: top.slice(0, 25) };
+    if (reset) {
+      this.reads.clear();
+      this.readsSince = Date.now();
+    }
+    return out;
   }
 
   // ---------------------------------------------------------------- setup & roles
@@ -928,23 +987,31 @@ export class ProjectDO extends DurableObject<unknown> {
     }
     if (e.kind === 'session') return 'ok';
     // edit: fold into the actor's recent edit line, renew its locks
-    this.sql.exec('UPDATE locks SET expires_at = ? WHERE actor_id = ?', now + LOCK_MS, me);
+    // Renewing a lock is a write; once every 10 minutes is plenty for a 2-hour lock.
+    this.sql.exec('UPDATE locks SET expires_at = ? WHERE actor_id = ? AND expires_at < ?', now + LOCK_MS, me, now + LOCK_MS - 10 * 60_000);
     const target = clip(e.text, 120);
     const last = this.sql
-      .exec<{ seq: number; ref: string }>(
-        "SELECT seq, ref FROM events WHERE actor_id = ? AND kind = 'edit' AND at > ? ORDER BY seq DESC LIMIT 1", me, now - EDIT_MERGE_MS,
+      .exec<{ seq: number; ref: string; at: number }>(
+        "SELECT seq, ref, at FROM events WHERE actor_id = ? AND kind = 'edit' AND at > ? ORDER BY seq DESC LIMIT 1", me, now - EDIT_MERGE_MS,
       )
       .toArray()[0];
     const list: string[] = last ? JSON.parse(last.ref || '[]') : [];
-    if (!list.includes(target)) list.push(target);
-    if (last) this.sql.exec('DELETE FROM events WHERE seq = ?', last.seq);
+    const fresh = !list.includes(target);
+    if (fresh) list.push(target);
     const shown = list.slice(-6);
     const text = `edited ${shown.join(', ')}${list.length > shown.length ? ` (+${list.length - shown.length} more)` : ''}`;
-    this.sql.exec(
-      "INSERT INTO events(actor_id, label, kind, text, ref, at) VALUES (?, ?, 'edit', ?, ?, ?)",
-      me, actorLabel(actor), text, JSON.stringify(list.slice(-40)), now,
-    );
-    this.broadcast('event');
+    if (last) {
+      // Same feed line: touch it only when the list changed or a minute passed (each touch is a write).
+      if (fresh || now - (last.at ?? 0) > 60_000) {
+        this.sql.exec('UPDATE events SET text = ?, ref = ?, at = ? WHERE seq = ?', text, JSON.stringify(list.slice(-40)), now, last.seq);
+      }
+    } else {
+      this.sql.exec(
+        "INSERT INTO events(actor_id, label, kind, text, ref, at) VALUES (?, ?, 'edit', ?, ?, ?)",
+        me, actorLabel(actor), text, JSON.stringify(list.slice(-40)), now,
+      );
+    }
+    if (fresh || !last) this.broadcast('event');
     return 'ok';
   }
 
@@ -1016,8 +1083,7 @@ export class ProjectDO extends DurableObject<unknown> {
       live,
       locks: this.liveLocks(now),
       counts: {
-        pages: count("SELECT COUNT(*) AS c FROM items WHERE kind != 'skill'"),
-        skills: count("SELECT COUNT(*) AS c FROM items WHERE kind = 'skill'"),
+        ...this.sql.exec<{ pages: number; skills: number }>("SELECT COALESCE(SUM(kind != 'skill'), 0) AS pages, COALESCE(SUM(kind = 'skill'), 0) AS skills FROM items").one(),
         openTasks: count("SELECT COUNT(*) AS c FROM tasks WHERE status != 'done'"),
       },
       // People see unread chat messages (per conversation); Claudes keep their hook inbox count.
@@ -1077,7 +1143,7 @@ export class ProjectDO extends DurableObject<unknown> {
     type Row = { from_label: string; text: string; at: number };
     const everyoneLast = this.sql.exec<Row>("SELECT from_label, text, at FROM messages WHERE to_id = '*' ORDER BY seq DESC LIMIT 1").toArray()[0] ?? null;
     const everyoneUnread = this.sql
-      .exec<{ c: number }>("SELECT COUNT(*) AS c FROM messages WHERE to_id = '*' AND from_user != ? AND seq > ?", me, readOf('everyone'))
+      .exec<{ c: number }>("SELECT COUNT(*) AS c FROM (SELECT 1 FROM messages WHERE to_id = '*' AND from_user != ? AND seq > ? ORDER BY seq DESC LIMIT 99)", me, readOf('everyone'))
       .one().c;
     const others = this.sql.exec<{ user_id: string; name: string; role: string }>('SELECT user_id, name, role FROM members WHERE user_id != ? ORDER BY name', me).toArray();
     return [
@@ -1094,7 +1160,7 @@ export class ProjectDO extends DurableObject<unknown> {
             )
             .toArray()[0] ?? null,
         unread: this.sql
-          .exec<{ c: number }>('SELECT COUNT(*) AS c FROM messages WHERE from_user = ? AND to_id = ? AND seq > ?', o.user_id, me, readOf(o.name))
+          .exec<{ c: number }>('SELECT COUNT(*) AS c FROM (SELECT 1 FROM messages WHERE from_user = ? AND to_id = ? AND seq > ? ORDER BY seq DESC LIMIT 99)', o.user_id, me, readOf(o.name))
           .one().c,
       })),
     ];
@@ -1396,7 +1462,8 @@ export class ProjectDO extends DurableObject<unknown> {
     const me = actorId(actor);
     this.sql.exec(
       `INSERT INTO status(actor_id, label, user_id, last_seen) VALUES (?, ?, ?, ?)
-       ON CONFLICT(actor_id) DO UPDATE SET last_seen = excluded.last_seen, label = excluded.label`,
+       ON CONFLICT(actor_id) DO UPDATE SET last_seen = excluded.last_seen, label = excluded.label
+       WHERE status.last_seen < excluded.last_seen - 60000 OR status.label != excluded.label`,
       me, actorLabel(actor), actor.userId, Date.now(),
     );
     this.sql.exec('INSERT OR IGNORE INTO cursors(actor_id) VALUES (?)', me);
@@ -1422,7 +1489,23 @@ export class ProjectDO extends DurableObject<unknown> {
   }
 
   /** Tells every open app window something changed; they refetch what they show. */
+  private lastActivityPing = 0;
+  private activityTimer: ReturnType<typeof setTimeout> | undefined;
+
   private broadcast(kind: string) {
+    // Every tool call a Claude makes is an "event"; pinging all open apps for each one made them
+    // all refetch everything many times a minute. Batch those into one ping per 15 s.
+    if (kind === 'event') {
+      const wait = this.lastActivityPing + 15_000 - Date.now();
+      if (wait > 0) {
+        this.activityTimer ??= setTimeout(() => {
+          this.activityTimer = undefined;
+          this.broadcast('event');
+        }, wait);
+        return;
+      }
+      this.lastActivityPing = Date.now();
+    }
     const msg = JSON.stringify({ type: 'changed', kind, at: Date.now() });
     for (const ws of this.ctx.getWebSockets()) {
       try {

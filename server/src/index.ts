@@ -197,6 +197,14 @@ async function route(req: Request, env: Env): Promise<Response> {
     return json(await dir.createUser(b.name ?? ''));
   }
 
+  // Admin: what a project's database reads cost (Cloudflare's free plan caps rows read per day).
+  if (path === '/api/admin/reads' && method === 'GET') {
+    if (!env.ADMIN_TOKEN || bearer(req) !== env.ADMIN_TOKEN) throw new BatonError('Wrong admin token.', 401);
+    const p = await dir.findProject(url.searchParams.get('project') ?? '');
+    if (!p) throw new BatonError('No such project.', 404);
+    return json(await projectObj(env, p.id).readStats(url.searchParams.get('reset') === '1'));
+  }
+
   if (path === '/api/admin/badges' && method === 'POST') {
     if (!env.ADMIN_TOKEN || bearer(req) !== env.ADMIN_TOKEN) throw new BatonError('Wrong admin token.', 401);
     const b = await body<{ user: string; badge: string; label?: string; remove?: boolean }>(req);
