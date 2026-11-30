@@ -3,6 +3,7 @@ import type { DirectoryDO, Identity } from './directory.ts';
 import type { ProjectDO, TaskArgs, WriteArgs } from './project.ts';
 import { type Actor, BatonError, isRole, readError, sha256 } from './shared.ts';
 import { buildMcpServer } from './tools.ts';
+import { type Op, opKeyFor, opShapeError, verifyOp } from './ops.ts';
 import { type AuthDeps, authRoutes, projectInviteRoutes } from './auth.ts';
 
 export { DirectoryDO } from './directory.ts';
@@ -15,6 +16,14 @@ interface Env {
   ADMIN_TOKEN?: string;
   /** Google OAuth client id (public) for "Continue with Google". */
   GOOGLE_CLIENT_ID?: string;
+  /** Secret behind each person's op key (backup mode). Falls back to ADMIN_TOKEN. */
+  OP_SECRET?: string;
+}
+
+function opSecret(env: Env): string {
+  const s = env.OP_SECRET || env.ADMIN_TOKEN;
+  if (!s) throw new BatonError('This server has no OP_SECRET or ADMIN_TOKEN set.', 503);
+  return s;
 }
 
 const json = (data: unknown, status = 200) => Response.json(data, { status });
@@ -236,6 +245,12 @@ async function route(req: Request, env: Env): Promise<Response> {
 
   if (path === '/api/me/chat-projects' && method === 'GET') return json(await dir.chatProjectsOf(who.userId));
 
+  // Backup mode: the key a person's apps sign their operations with (people only, not Claudes).
+  if (path === '/api/me/op-key' && method === 'GET') {
+    if (who.agentId) throw new BatonError('Only your Baton app gets the op key, not a Claude.', 403);
+    return json({ key: await opKeyFor(opSecret(env), who.userId) });
+  }
+
   if (path === '/api/me' && method === 'GET') {
     return json({
       user: who.userName,
@@ -314,7 +329,7 @@ async function route(req: Request, env: Env): Promise<Response> {
     return text(await obj.event(await withJob(req, obj, actor), { kind: b.kind, text: String(b.text ?? '') }));
   }
 
-  const pm = /^\/api\/projects\/([a-z0-9_-]+)\/(members|feed|skills|import|overview|tree|page|tasks|messages|conversations|chat|post|comment|status|ticket|jobs|chatjob|notices|wake|wakes|wake-opt|wake-claim|wake-finish|invites|invite-revoke|email-invites|profiles|dispatch-claim|dispatch-finish|delete|background|tag-color|images)$/.exec(path);
+  const pm = /^\/api\/projects\/([a-z0-9_-]+)\/(members|feed|skills|import|overview|tree|page|tasks|messages|conversations|chat|post|comment|status|ticket|jobs|chatjob|notices|wake|wakes|wake-opt|wake-claim|wake-finish|invites|invite-revoke|email-invites|profiles|dispatch-claim|dispatch-finish|delete|background|tag-color|images|ops)$/.exec(path);
   if (pm?.[1] && pm[2]) {
     const { obj, ref } = await resolveProject(env, who, pm[1]);
     const what = pm[2];
@@ -339,6 +354,26 @@ async function route(req: Request, env: Env): Promise<Response> {
       const r = await obj.addImage(actor, await body<{ mime?: string; name?: string; data?: string }>(req));
       const link = `${url.origin}/i/${ref.slug}/${r.id}`;
       return json({ ...r, url: link, markdown: `![${r.name}](${link})` });
+    }
+    if (what === 'ops' && method === 'GET') {
+      return json(await obj.opsAfter(actor, url.searchParams.get('after') ?? '', Number(url.searchParams.get('limit') ?? 500)));
+    }
+    if (what === 'ops' && method === 'POST') {
+      const b = await body<{ ops?: unknown[] }>(req);
+      if (!Array.isArray(b.ops)) throw new BatonError('Send { ops: [...] }.');
+      if (b.ops.length > 500) throw new BatonError('At most 500 operations per upload.');
+      const secret = opSecret(env);
+      const good: Op[] = [];
+      const rejected: { id: string; error: string }[] = [];
+      for (const raw of b.ops) {
+        const bad = opShapeError(raw);
+        const op = raw as Op;
+        if (bad) rejected.push({ id: String((raw as { id?: unknown })?.id ?? '?'), error: bad });
+        else if (!(await verifyOp(secret, op))) rejected.push({ id: op.id, error: 'bad signature' });
+        else good.push(op);
+      }
+      const r = await obj.replay(actor, good);
+      return json({ ...r, failed: [...rejected, ...r.failed] });
     }
     if (what === 'tag-color' && method === 'POST') return json(await obj.setTagColor(actor, await body<{ tag?: string; color?: number }>(req)));
     if (what === 'background' && method === 'GET') return json(await obj.background(actor));

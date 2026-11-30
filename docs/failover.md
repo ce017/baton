@@ -59,12 +59,29 @@ gets everything that happened in the meantime.
 
 ## Build order
 
-1. Op log + HLC on the server (every write recorded); `ops` endpoint to fetch and to replay.
+1. **Done 2026-11-30.** Op log + HLC on the server (every write recorded); `ops` endpoint to fetch and to replay.
 2. Local copy in the app: SQLite + `SqlStorage` adapter + `project.ts` running locally; app reads
    from the copy, writes go to the server and the copy.
 3. Backup mode switch, banner and notification; hooks/MCP routed to the local app.
 4. Peer to peer: signaling over ntfy.sh, WebRTC data channel, op exchange.
 5. Catch-up to Cloudflare, conflict notes, tests (two apps, kill the server, edit both, restore).
+
+## Step 1 as built (server/src/ops.ts, project.ts)
+
+- Every write method of the project object (write, status, lock, post, task, board, skill, jobs, wakes,
+  dispatches, pictures, tag colours, background) runs as an operation and lands in the `ops` table:
+  `{hlc, id, origin, actor, method, args, created}`. Reads are not logged. Picture data stays out of the log.
+- Time and new ids inside an operation come from the operation (`clock()`, `uid()` derived from the op id),
+  so replaying it anywhere gives the same result. Tested: a job made by replay has the id the PC made.
+- `GET /api/projects/:slug/ops?after=<hlc>&limit=` returns operations oldest first (viewers and up).
+- `POST /api/projects/:slug/ops {ops}` replays operations made on PCs: each must be signed with its
+  author's op key (`GET /api/me/op-key`, people only; HMAC of OP_SECRET or ADMIN_TOKEN). Already-known
+  ids are skipped, non-members and bad signatures refused, normal permissions apply (a member still
+  can't write pages). Ids that collide (T-41 made on a PC and on the server) are remapped for the rest
+  of the batch, including inside message text.
+- Limit: remaps last for one upload. The uploading PC should send everything it knows since the last
+  stamp the server confirmed, in one batch (up to 500 ops per request, in order).
+- 30 days of operations are kept.
 
 ## Cheaper first step (done 2026-11-28)
 

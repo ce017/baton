@@ -1,4 +1,5 @@
 import { DurableObject } from 'cloudflare:workers';
+import { hlcMax, hlcNext, hlcWall, type Op, type OpActor, opUuid, remapArgs } from './ops.ts';
 import {
   type Actor,
   actorId,
@@ -200,6 +201,10 @@ export class ProjectDO extends DurableObject<unknown> {
       CREATE INDEX IF NOT EXISTS wakes_to ON wakes(to_user, created_at);
       CREATE INDEX IF NOT EXISTS wakes_from ON wakes(from_user, created_at);
     `);
+    // Backup mode: every write as an operation, in clock order (see ops.ts, docs/failover.md).
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS ops(
+      hlc TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE, origin TEXT NOT NULL, actor TEXT NOT NULL,
+      method TEXT NOT NULL, args TEXT NOT NULL, created TEXT NOT NULL DEFAULT '[]', at INTEGER NOT NULL)`);
   }
 
   // ---------------------------------------------------------------- read counter
@@ -208,7 +213,7 @@ export class ProjectDO extends DurableObject<unknown> {
 
   private reads = new Map<string, { rows: number; calls: number }>();
   private open: SqlStorageCursor<Record<string, SqlStorageValue>>[] = [];
-  private readsSince = Date.now();
+  private readsSince = this.clock();
 
   private counted(sql: SqlStorage): SqlStorage {
     const exec = sql.exec.bind(sql);
@@ -242,9 +247,127 @@ export class ProjectDO extends DurableObject<unknown> {
     const out = { since: this.readsSince, total: top.reduce((n, r) => n + r.rows, 0), top: top.slice(0, 25) };
     if (reset) {
       this.reads.clear();
-      this.readsSince = Date.now();
+      this.readsSince = this.clock();
     }
     return out;
+  }
+
+  // ---------------------------------------------------------------- change log (backup mode)
+  // Every write runs as an operation: its time and the ids it makes come from the operation, so
+  // replaying the log on a PC's copy (or replaying a PC's operations here) gives the same result.
+
+  private opCtx: { now: number; id: string; n: number; created: string[] } | null = null;
+  private opsSinceTrim = 0;
+
+  /** The time of the operation being applied, or now. */
+  private clock(): number {
+    return this.opCtx?.now ?? Date.now();
+  }
+
+  /** A new id: derived from the operation being applied, so every copy makes the same one. */
+  private uid(): string {
+    if (!this.opCtx) return crypto.randomUUID();
+    return opUuid(this.opCtx.id, this.opCtx.n++);
+  }
+
+  /** Runs a write method as an operation and records it. `meta` replays one made elsewhere. */
+  async runOp(method: string, actor: Actor, args: unknown[], meta?: { id: string; hlc: string; origin: string }) {
+    const fn = OP_ORIGINALS[method];
+    if (!fn) throw new BatonError(`${method} is not an operation.`);
+    if (this.opCtx) return { result: await fn.call(this, actor, ...args), created: [] as string[], hlc: '' };
+    const hlc = meta?.hlc ?? hlcNext(this.meta('hlc'), 'cf');
+    const id = meta?.id ?? crypto.randomUUID();
+    this.opCtx = { now: meta ? hlcWall(hlc) : Date.now(), id, n: 0, created: [] };
+    try {
+      const result = await fn.call(this, actor, ...args);
+      const created = this.opCtx.created;
+      const who: OpActor = { userId: actor.userId, userName: actor.userName, agentId: actor.agentId, agentName: actor.agentName, job: actor.job };
+      this.sql.exec(
+        'INSERT INTO ops(hlc, id, origin, actor, method, args, created, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        hlc, id, meta?.origin ?? 'cf', JSON.stringify(who), method, JSON.stringify(storableArgs(method, args)), JSON.stringify(created), Date.now(),
+      );
+      this.setMeta('hlc', hlcMax(this.meta('hlc'), hlc) as string);
+      if (++this.opsSinceTrim >= 200) {
+        // Keep 30 days of operations: enough for any outage, small enough to stay cheap.
+        this.opsSinceTrim = 0;
+        const cutoff = (Date.now() - 30 * 864e5).toString(36).padStart(11, '0');
+        this.sql.exec('DELETE FROM ops WHERE hlc < ?', cutoff);
+      }
+      return { result, created, hlc };
+    } finally {
+      this.opCtx = null;
+    }
+  }
+
+  /** Operations after a clock stamp, oldest first: how a PC keeps its copy current. */
+  async opsAfter(actor: Actor, after: string, limit = 500) {
+    this.need(actor, 'viewer');
+    const rows = this.sql
+      .exec<{ hlc: string; id: string; origin: string; actor: string; method: string; args: string; created: string }>(
+        'SELECT hlc, id, origin, actor, method, args, created FROM ops WHERE hlc > ? ORDER BY hlc LIMIT ?',
+        after || '', Math.max(1, Math.min(1000, Math.floor(limit) || 500)),
+      )
+      .toArray();
+    const ops: Op[] = rows.map((r) => ({
+      hlc: r.hlc, id: r.id, origin: r.origin, actor: JSON.parse(r.actor) as OpActor, method: r.method, args: JSON.parse(r.args) as unknown[], created: JSON.parse(r.created) as string[],
+    }));
+    return { ops, last: ops.at(-1)?.hlc ?? after ?? '', head: this.meta('hlc') ?? '' };
+  }
+
+  /**
+   * Applies operations made on the team's PCs while Cloudflare was out (signatures already
+   * checked by the Worker). Oldest first; ones already here are skipped; ids that collide
+   * (two PCs both made T-41) are remapped for the rest of the batch.
+   */
+  async replay(uploader: Actor, ops: Op[]) {
+    this.need(uploader, 'member');
+    const remap = new Map<string, string>();
+    const failed: { id: string; error: string }[] = [];
+    let applied = 0;
+    let skipped = 0;
+    for (const op of [...ops].sort((a, b) => (a.hlc < b.hlc ? -1 : a.hlc > b.hlc ? 1 : 0))) {
+      const isWrite = OP_METHODS[op.method];
+      if (!isWrite) {
+        failed.push({ id: op.id, error: `${op.method} is not an operation.` });
+        continue;
+      }
+      if (this.sql.exec('SELECT 1 FROM ops WHERE id = ?', op.id).toArray().length) {
+        skipped++;
+        continue;
+      }
+      const m = this.sql.exec<{ name: string }>('SELECT name FROM members WHERE user_id = ?', op.actor.userId).toArray()[0];
+      if (!m) {
+        failed.push({ id: op.id, error: 'Its author is not a member of this project.' });
+        continue;
+      }
+      const actor: Actor = {
+        userId: op.actor.userId,
+        userName: m.name,
+        agentId: op.actor.agentId,
+        agentName: op.actor.agentId ? clip(op.actor.agentName, 32) || 'Claude' : undefined,
+        job: op.actor.job ? clip(op.actor.job, 40) : undefined,
+      };
+      const args = remapArgs(op.args, remap);
+      if (!isWrite(args)) {
+        skipped++;
+        continue;
+      }
+      try {
+        const r = await this.runOp(op.method, actor, args, { id: op.id, hlc: op.hlc, origin: op.origin });
+        (op.created ?? []).forEach((was, i) => {
+          const now = r.created[i];
+          if (now && now !== was) remap.set(was, now);
+        });
+        applied++;
+      } catch (e) {
+        failed.push({ id: op.id, error: readableError(e) });
+      }
+    }
+    if (applied) {
+      this.log(uploader, 'sync', `brought in ${applied} change${applied === 1 ? '' : 's'} made on the team's PCs while Cloudflare was out`);
+      this.broadcast('sync');
+    }
+    return { applied, skipped, failed, remap: Object.fromEntries(remap) };
   }
 
   // ---------------------------------------------------------------- setup & roles
@@ -259,7 +382,7 @@ export class ProjectDO extends DurableObject<unknown> {
       owner.userId,
       owner.name,
       'owner',
-      Date.now(),
+      this.clock(),
     );
     this.log({ userId: owner.userId, userName: owner.name }, 'project', `created the project "${project.name}"`);
   }
@@ -290,7 +413,7 @@ export class ProjectDO extends DurableObject<unknown> {
     if (cur && ROLE_RANK[cur] >= ROLE_RANK[role]) return cur;
     this.sql.exec(
       'INSERT INTO members(user_id, name, role, added_at) VALUES (?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET role = excluded.role, name = excluded.name',
-      target.userId, target.name, role, Date.now(),
+      target.userId, target.name, role, this.clock(),
     );
     this.broadcast('members');
     return role;
@@ -322,7 +445,7 @@ export class ProjectDO extends DurableObject<unknown> {
       target.userId,
       target.name,
       role,
-      Date.now(),
+      this.clock(),
     );
     this.log(actor, 'member', `${theirs ? 'made' : 'added'} ${target.name} ${role}`);
     return `${target.name} is now ${role}.`;
@@ -374,7 +497,7 @@ export class ProjectDO extends DurableObject<unknown> {
   async brief(actor: Actor): Promise<string> {
     const role = this.need(actor, 'member');
     this.seen(actor);
-    const now = Date.now();
+    const now = this.clock();
     const me = actorId(actor);
     const out: string[] = [];
     out.push(`Baton · ${this.meta('name')} · you are ${actorLabel(actor)} (${role}) · ${new Date(now).toISOString().slice(0, 16)}Z`);
@@ -489,7 +612,7 @@ export class ProjectDO extends DurableObject<unknown> {
     this.need(actor, 'member');
     this.seen(actor);
     const me = actorId(actor);
-    const now = Date.now();
+    const now = this.clock();
     const cur = this.cursor(me);
     const rows = this.sql
       .exec<{ seq: number; label: string; text: string; at: number }>(
@@ -509,7 +632,7 @@ export class ProjectDO extends DurableObject<unknown> {
   async search(actor: Actor, query: string): Promise<string> {
     this.need(actor, 'member');
     this.seen(actor);
-    const now = Date.now();
+    const now = this.clock();
     const words = query.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? [];
     if (!words.length) return 'Give some words to search for.';
     // loose stems so 'favourites' finds 'favourited'; any word may match, best matches first
@@ -560,7 +683,7 @@ export class ProjectDO extends DurableObject<unknown> {
         .toArray();
       return `No page at "${path}".${near.length ? ` Did you mean: ${near.map((n) => n.path).join(', ')}?` : ''}`;
     }
-    const now = Date.now();
+    const now = this.clock();
     const body = item.body.length > MAX_BODY ? `${item.body.slice(0, MAX_BODY)}\n\n[… cut at ${MAX_BODY} characters of ${item.body.length}]` : item.body;
     const comments = this.comments(item.path, 10);
     const out = [
@@ -582,7 +705,7 @@ export class ProjectDO extends DurableObject<unknown> {
     this.seen(actor);
     const path = cleanPath(a.path);
     const existing = this.item(path);
-    const now = Date.now();
+    const now = this.clock();
     const me = actorId(actor);
     const label = actorLabel(actor);
 
@@ -618,7 +741,7 @@ export class ProjectDO extends DurableObject<unknown> {
         kind, title, summary, body, tags, pinned, version, me, label, now, id,
       );
     } else {
-      id = crypto.randomUUID();
+      id = this.uid();
       version = 1;
       this.sql.exec(
         `INSERT INTO items(id, kind, path, path_key, title, summary, body, tags, pinned, version, updated_by, updated_by_name, updated_at)
@@ -635,7 +758,7 @@ export class ProjectDO extends DurableObject<unknown> {
     this.need(actor, 'member');
     assertNoSecret(s.doing, s.where, s.next);
     const me = actorId(actor);
-    const now = Date.now();
+    const now = this.clock();
     this.seen(actor);
     const before = this.sql.exec<{ doing: string }>('SELECT doing FROM status WHERE actor_id = ?', me).toArray()[0];
     this.sql.exec(
@@ -655,7 +778,7 @@ export class ProjectDO extends DurableObject<unknown> {
     if (!area) throw new BatonError('Name the area, e.g. "ServerScriptService.FishService".');
     const key = area.toLowerCase();
     const me = actorId(actor);
-    const now = Date.now();
+    const now = this.clock();
     const held = this.sql
       .exec<{ actor_id: string; label: string; at: number; expires_at: number; note: string }>(
         'SELECT actor_id, label, at, expires_at, note FROM locks WHERE area_key = ?', key,
@@ -708,13 +831,14 @@ export class ProjectDO extends DurableObject<unknown> {
       toId = m.user_id;
       toLabel = m.name;
     }
-    const now = Date.now();
+    const now = this.clock();
     this.sql.exec(
       'INSERT INTO messages(from_id, from_label, from_user, to_id, to_label, kind, text, ref, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
       actorId(actor), actorLabel(actor), actor.userId, toId, toLabel, kind, text, a.ref ?? '', now,
     );
     this.log(actor, 'post', `posted a ${kind} to ${toLabel}: ${clip(text, 120)}`);
     const seq = this.sql.exec<{ id: number }>('SELECT last_insert_rowid() AS id').toArray()[0]?.id ?? 0;
+    this.opCtx?.created.push(`M-${seq}`);
     const woke = this.wakeMentioned(actor, seq, text);
     return `Sent your ${kind} to ${toLabel}.${woke.length ? ` Woke ${woke.join(', ')} to answer.` : ' Claudes see it between their steps or at their next prompt.'}`;
   }
@@ -722,7 +846,7 @@ export class ProjectDO extends DurableObject<unknown> {
   async inbox(actor: Actor, all = false): Promise<string> {
     this.need(actor, 'member');
     this.seen(actor);
-    const now = Date.now();
+    const now = this.clock();
     const rows = all ? this.visibleMessages(actor, 20) : this.unread(actor, 20);
     if (!rows.length) return all ? 'No messages yet.' : 'No new messages.';
     if (!all) this.markRead(actor, rows);
@@ -747,7 +871,7 @@ export class ProjectDO extends DurableObject<unknown> {
     const forMe = (m: { text: string; ref: string }) => m.text.toLowerCase().includes(label) || (!!m.ref && mine.has(m.ref.toUpperCase()));
     if (urgent && !rows.some(forMe)) return '';
     this.markRead(actor, rows);
-    const now = Date.now();
+    const now = this.clock();
     const lines = rows.map((m) => `${this.formatMessage(m, now)}${forMe(m) ? '  ← for you' : ''}`);
     const ask = rows.some(forMe)
       ? `Messages marked "for you" are addressed to you (${actorLabel(actor)}): answer them now with baton_post (to the sender, ref the message), in a line or two, then carry on with your work.`
@@ -778,7 +902,7 @@ export class ProjectDO extends DurableObject<unknown> {
         )
         .toArray()[0];
       if (!t) throw new BatonError(`No task ${a.id ?? ''}.`, 404);
-      const now0 = Date.now();
+      const now0 = this.clock();
       const cs = this.sql
         .exec<{ by_name: string; text: string; at: number }>('SELECT by_name, text, at FROM comments WHERE target = ? ORDER BY at', t.id)
         .toArray();
@@ -797,7 +921,7 @@ export class ProjectDO extends DurableObject<unknown> {
     const role = this.need(actor, 'member');
     const admin = role === 'owner' || role === 'admin';
     this.seen(actor);
-    const now = Date.now();
+    const now = this.clock();
     const label = actorLabel(actor);
     if (a.status && !TASK_STATUSES.includes(a.status)) throw new BatonError('Status is todo, doing, blocked or done.');
     assertNoSecret(a.title, a.notes, a.area, a.assignee);
@@ -825,6 +949,7 @@ export class ProjectDO extends DurableObject<unknown> {
       if (!title) throw new BatonError('A task needs a title.');
       const n = this.bump('task_n');
       const id = `T-${n}`;
+      this.opCtx?.created.push(id);
       this.sql.exec(
         `INSERT INTO tasks(id, n, title, status, assignee, area, notes, created_by_name, updated_by_name, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -852,7 +977,7 @@ export class ProjectDO extends DurableObject<unknown> {
 
   async board(actor: Actor, a: BoardArgs): Promise<string> {
     const board = clip(a.board, 60) || 'Main';
-    const now = Date.now();
+    const now = this.clock();
     if (a.action === 'list') {
       this.need(actor, 'member');
       this.seen(actor);
@@ -892,6 +1017,7 @@ export class ProjectDO extends DurableObject<unknown> {
       const kind = (PIN_KINDS as readonly string[]).includes(a.kind ?? '') ? (a.kind as string) : 'note';
       const n = this.bump('pin_n');
       const id = `P-${n}`;
+      this.opCtx?.created.push(id);
       this.sql.exec('INSERT INTO pins(id, n, board, kind, text, ref, by_name, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', id, n, board, kind, text, clip(a.ref, 200), actorLabel(actor), now);
       this.log(actor, 'pin', `pinned ${kind} on ${board}: ${text}`, id);
       return `Pinned ${id} on "${board}".`;
@@ -910,7 +1036,7 @@ export class ProjectDO extends DurableObject<unknown> {
   }
 
   async skill(actor: Actor, a: SkillArgs): Promise<string> {
-    const now = Date.now();
+    const now = this.clock();
     if (a.action === 'list') {
       this.need(actor, 'member');
       this.seen(actor);
@@ -952,7 +1078,7 @@ export class ProjectDO extends DurableObject<unknown> {
       );
       this.index(existing.id, path, name, summary, body, 'skill');
     } else {
-      const id = crypto.randomUUID();
+      const id = this.uid();
       this.sql.exec(
         `INSERT INTO items(id, kind, path, path_key, title, summary, body, tags, version, files, updated_by, updated_by_name, updated_at)
          VALUES (?, 'skill', ?, ?, ?, ?, ?, 'skill', 1, ?, ?, ?, ?)`,
@@ -978,7 +1104,7 @@ export class ProjectDO extends DurableObject<unknown> {
     if (!this.role(actor.userId)) throw new BatonError('Not a member of this project.', 403);
     this.seen(actor);
     const me = actorId(actor);
-    const now = Date.now();
+    const now = this.clock();
     if (findSecretQuiet(e.text)) return 'skipped';
     if (e.kind === 'reply') {
       this.sql.exec('UPDATE status SET last_reply = ?, last_reply_at = ? WHERE actor_id = ?', clip(e.text, 400), now, me);
@@ -1031,7 +1157,7 @@ export class ProjectDO extends DurableObject<unknown> {
   async overview(actor: Actor) {
     const role = this.need(actor, 'viewer');
     this.seen(actor);
-    const now = Date.now();
+    const now = this.clock();
     const live = this.sql
       .exec<{
         actor_id: string;
@@ -1128,7 +1254,7 @@ export class ProjectDO extends DurableObject<unknown> {
     return this.sql
       .exec<{ id: string; n: number; title: string; status: string; assignee: string; area: string; notes: string; created_by_name: string; updated_by_name: string; updated_at: number }>(
         `SELECT * FROM tasks WHERE status != 'done' OR updated_at > ? ORDER BY n DESC LIMIT 300`,
-        Date.now() - 14 * 864e5,
+        this.clock() - 14 * 864e5,
       )
       .toArray()
       .map((t) => ({ ...t, comments: this.comments(t.id, 50) }));
@@ -1239,10 +1365,10 @@ export class ProjectDO extends DurableObject<unknown> {
     if (!opt?.enabled) throw new BatonError(`${m.name} hasn't turned on Wake on their PC.`, 409);
     const busy = this.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM wakes WHERE to_user = ? AND status IN ('pending', 'running')", m.user_id).toArray()[0]?.c ?? 0;
     if (busy) throw new BatonError(`${m.name}'s Claude already has a wake request waiting or running.`, 409);
-    const id = `W-${crypto.randomUUID().slice(0, 6)}`;
+    const id = `W-${this.uid().slice(0, 6)}`;
     this.sql.exec(
       "INSERT INTO wakes(id, from_user, from_label, to_user, to_name, task, text, status, result, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', '', ?, ?)",
-      id, actor.userId, actorLabel(actor), m.user_id, m.name, clip(a.task ?? '', 20), clip(text, 1500), Date.now(), Date.now(),
+      id, actor.userId, actorLabel(actor), m.user_id, m.name, clip(a.task ?? '', 20), clip(text, 1500), this.clock(), this.clock(),
     );
     this.log(actor, 'wake', `asked ${m.name}'s Claude to wake up: ${clip(text, 100)}`);
     this.broadcast('wake');
@@ -1255,10 +1381,10 @@ export class ProjectDO extends DurableObject<unknown> {
     if (actor.agentId) throw new BatonError('People turn Wake on, not their Claudes.', 403);
     this.sql.exec(
       'INSERT INTO wake_opt(user_id, enabled, updated_at) VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at',
-      actor.userId, enabled ? 1 : 0, Date.now(),
+      actor.userId, enabled ? 1 : 0, this.clock(),
     );
     if (!enabled) {
-      this.sql.exec("UPDATE wakes SET status = 'refused', result = 'Wake was turned off.', updated_at = ? WHERE to_user = ? AND status = 'pending'", Date.now(), actor.userId);
+      this.sql.exec("UPDATE wakes SET status = 'refused', result = 'Wake was turned off.', updated_at = ? WHERE to_user = ? AND status = 'pending'", this.clock(), actor.userId);
     }
     this.broadcast('wake');
     return { enabled };
@@ -1271,13 +1397,13 @@ export class ProjectDO extends DurableObject<unknown> {
     const cols = 'id, from_label, to_name, task, text, status, result, created_at, updated_at';
     const sent = this.sql.exec<W>(`SELECT ${cols} FROM wakes WHERE from_user = ? ORDER BY created_at DESC LIMIT 10`, actor.userId).toArray();
     const forMe = this.sql
-      .exec<W>(`SELECT ${cols} FROM wakes WHERE to_user = ? AND (status IN ('pending', 'running') OR updated_at > ?) ORDER BY created_at DESC LIMIT 10`, actor.userId, Date.now() - 86_400_000)
+      .exec<W>(`SELECT ${cols} FROM wakes WHERE to_user = ? AND (status IN ('pending', 'running') OR updated_at > ?) ORDER BY created_at DESC LIMIT 10`, actor.userId, this.clock() - 86_400_000)
       .toArray();
     const allow = this.sql
       .exec<{ name: string }>('SELECT m.name FROM wake_opt w JOIN members m ON m.user_id = w.user_id WHERE w.enabled = 1')
       .toArray()
       .map((r) => r.name);
-    return { now: Date.now(), sent, forMe, allow };
+    return { now: this.clock(), sent, forMe, allow };
   }
 
   /** The target's app takes a pending request before running it (only one PC runs it). */
@@ -1286,7 +1412,7 @@ export class ProjectDO extends DurableObject<unknown> {
     const row = this.sql.exec<{ to_user: string; status: string }>('SELECT to_user, status FROM wakes WHERE id = ?', id).toArray()[0];
     if (!row || row.to_user !== actor.userId) throw new BatonError('No such wake request for you.', 404);
     if (row.status !== 'pending') throw new BatonError('Already taken.', 409);
-    this.sql.exec("UPDATE wakes SET status = 'running', updated_at = ? WHERE id = ?", Date.now(), id);
+    this.sql.exec("UPDATE wakes SET status = 'running', updated_at = ? WHERE id = ?", this.clock(), id);
     this.broadcast('wake');
     return { ok: true };
   }
@@ -1298,7 +1424,7 @@ export class ProjectDO extends DurableObject<unknown> {
     const status = ['done', 'failed', 'refused'].includes(a.status) ? a.status : 'failed';
     const result = clip(String(a.result ?? '').trim(), 600);
     assertNoSecret(result);
-    const now = Date.now();
+    const now = this.clock();
     this.sql.exec('UPDATE wakes SET status = ?, result = ?, updated_at = ? WHERE id = ?', status, result, now, id);
     // Tell whoever asked, as a direct message from this person's Claude.
     const label = `${actor.userName}'s Claude`;
@@ -1314,8 +1440,8 @@ export class ProjectDO extends DurableObject<unknown> {
   async issueTicket(actor: Actor): Promise<string> {
     this.need(actor, 'viewer');
     const ticket = crypto.randomUUID();
-    this.sql.exec('DELETE FROM tickets WHERE expires_at < ?', Date.now());
-    this.sql.exec('INSERT INTO tickets(ticket, user_id, user_name, expires_at) VALUES (?, ?, ?, ?)', ticket, actor.userId, actor.userName, Date.now() + 60_000);
+    this.sql.exec('DELETE FROM tickets WHERE expires_at < ?', this.clock());
+    this.sql.exec('INSERT INTO tickets(ticket, user_id, user_name, expires_at) VALUES (?, ?, ?, ?)', ticket, actor.userId, actor.userName, this.clock() + 60_000);
     return ticket;
   }
 
@@ -1325,7 +1451,7 @@ export class ProjectDO extends DurableObject<unknown> {
     const ticket = new URL(req.url).searchParams.get('ticket') ?? '';
     const row = this.sql.exec<{ user_id: string; expires_at: number }>('SELECT user_id, expires_at FROM tickets WHERE ticket = ?', ticket).toArray()[0];
     this.sql.exec('DELETE FROM tickets WHERE ticket = ?', ticket);
-    if (!row || row.expires_at < Date.now() || !this.role(row.user_id)) return new Response('Bad or expired ticket', { status: 401 });
+    if (!row || row.expires_at < this.clock() || !this.role(row.user_id)) return new Response('Bad or expired ticket', { status: 401 });
     const pair = new WebSocketPair();
     this.ctx.acceptWebSocket(pair[1]);
     return new Response(null, { status: 101, webSocket: pair[0] });
@@ -1377,9 +1503,9 @@ export class ProjectDO extends DurableObject<unknown> {
     if (bytes.length > 1_900_000) throw new BatonError('That picture is too big (1.9 MB at most after shrinking).');
     const used = this.sql.exec<{ s: number | null }>('SELECT SUM(size) AS s FROM images').one().s ?? 0;
     if (used + bytes.length > 3_000_000_000) throw new BatonError('This project holds 3 GB of pictures already.');
-    const id = crypto.randomUUID().replace(/-/g, '').slice(0, 24);
+    const id = this.uid().replace(/-/g, '').slice(0, 24);
     const name = clip(String(a.name ?? '').replace(/[[\]()\r\n]/g, ' ').replace(/\s+/g, ' ').trim() || 'image', 80);
-    this.sql.exec('INSERT INTO images(id, mime, name, size, data, by_name, at) VALUES (?, ?, ?, ?, ?, ?, ?)', id, mime, name, bytes.length, bytes.buffer, actorLabel(actor), Date.now());
+    this.sql.exec('INSERT INTO images(id, mime, name, size, data, by_name, at) VALUES (?, ?, ?, ?, ?, ?, ?)', id, mime, name, bytes.length, bytes.buffer, actorLabel(actor), this.clock());
     return { id, name };
   }
 
@@ -1412,7 +1538,7 @@ export class ProjectDO extends DurableObject<unknown> {
       this.setMeta('bg_kind', '');
       this.setMeta('bg', '');
     }
-    this.setMeta('bg_at', String(Date.now()));
+    this.setMeta('bg_at', String(this.clock()));
     this.log(actor, 'board', 'changed the board background', '');
     return this.background(actor);
   }
@@ -1464,7 +1590,7 @@ export class ProjectDO extends DurableObject<unknown> {
       `INSERT INTO status(actor_id, label, user_id, last_seen) VALUES (?, ?, ?, ?)
        ON CONFLICT(actor_id) DO UPDATE SET last_seen = excluded.last_seen, label = excluded.label
        WHERE status.last_seen < excluded.last_seen - 60000 OR status.label != excluded.label`,
-      me, actorLabel(actor), actor.userId, Date.now(),
+      me, actorLabel(actor), actor.userId, this.clock(),
     );
     this.sql.exec('INSERT OR IGNORE INTO cursors(actor_id) VALUES (?)', me);
   }
@@ -1481,7 +1607,7 @@ export class ProjectDO extends DurableObject<unknown> {
   private log(actor: Actor, kind: string, text: string, ref = '') {
     this.sql.exec(
       'INSERT INTO events(actor_id, label, kind, text, ref, at) VALUES (?, ?, ?, ?, ?, ?)',
-      actorId(actor), actorLabel(actor), kind, clip(text, 400), ref, Date.now(),
+      actorId(actor), actorLabel(actor), kind, clip(text, 400), ref, this.clock(),
     );
     // keep the feed bounded
     this.sql.exec('DELETE FROM events WHERE seq < (SELECT MAX(seq) - 5000 FROM events)');
@@ -1506,7 +1632,7 @@ export class ProjectDO extends DurableObject<unknown> {
       }
       this.lastActivityPing = Date.now();
     }
-    const msg = JSON.stringify({ type: 'changed', kind, at: Date.now() });
+    const msg = JSON.stringify({ type: 'changed', kind, at: this.clock() });
     for (const ws of this.ctx.getWebSockets()) {
       try {
         ws.send(msg);
@@ -1554,7 +1680,7 @@ export class ProjectDO extends DurableObject<unknown> {
   async jobFor(actor: Actor, session: string, info: { cwd?: string; title?: string; name?: string } = {}): Promise<string | null> {
     this.need(actor, 'member');
     if (!actor.agentId) return null;
-    const now = Date.now();
+    const now = this.clock();
     // The chat's own name (from Claude Code) wins; the first prompt is only a stand-in until it has one.
     const name = clip(info.name ?? '', 80);
     this.sql.exec(
@@ -1583,7 +1709,7 @@ export class ProjectDO extends DurableObject<unknown> {
     }
     const owned = this.sql.exec<{ user_id: string }>('SELECT user_id FROM chats WHERE session = ?', session).toArray()[0];
     if (owned && owned.user_id !== actor.userId) throw new BatonError('That chat belongs to someone else.', 403);
-    const now = Date.now();
+    const now = this.clock();
     this.sql.exec(
       `INSERT INTO chats(session, user_id, agent_id, job_id, title, cwd, first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(session) DO UPDATE SET job_id = excluded.job_id,
@@ -1607,7 +1733,7 @@ export class ProjectDO extends DurableObject<unknown> {
       )
       .toArray();
     return {
-      now: Date.now(),
+      now: this.clock(),
       jobs: jobs.map((j) => ({ id: j.id, name: j.name, instructions: j.instructions, labels: parseList(j.labels), kind: j.kind === 'manager' ? 'manager' : 'worker', auto: !!j.auto, wake: j.wake !== 0, updatedAt: j.updated_at })),
       chats,
       dispatches: this.sql
@@ -1630,13 +1756,13 @@ export class ProjectDO extends DurableObject<unknown> {
     const wake = a.wake === false ? 0 : 1;
     const clash = this.sql.exec<{ id: string }>('SELECT id FROM jobs WHERE user_id = ? AND lower(name) = lower(?)', actor.userId, name).toArray()[0];
     if (clash && clash.id !== a.id) throw new BatonError(`You already have a job called ${name}.`, 409);
-    const now = Date.now();
+    const now = this.clock();
     if (a.id) {
       const cur = this.sql.exec<{ user_id: string }>('SELECT user_id FROM jobs WHERE id = ?', a.id).toArray()[0];
       if (!cur || cur.user_id !== actor.userId) throw new BatonError('No such job.', 404);
       this.sql.exec('UPDATE jobs SET name = ?, instructions = ?, labels = ?, kind = ?, auto = ?, wake = ?, updated_at = ? WHERE id = ?', name, instructions, JSON.stringify(labels), kind, auto, wake, now, a.id);
     } else {
-      const id = `j_${crypto.randomUUID().slice(0, 8)}`;
+      const id = `j_${this.uid().slice(0, 8)}`;
       this.sql.exec('INSERT INTO jobs(id, user_id, name, instructions, labels, kind, auto, wake, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', id, actor.userId, name, instructions, JSON.stringify(labels), kind, auto, wake, now);
     }
     this.broadcast('jobs');
@@ -1696,7 +1822,7 @@ export class ProjectDO extends DurableObject<unknown> {
    */
   private wakeMentioned(actor: Actor, seq: number, text: string): string[] {
     const lower = text.toLowerCase();
-    const now = Date.now();
+    const now = this.clock();
     const woke: string[] = [];
     const jobs = this.sql.exec<OwnedJob>('SELECT j.*, m.name AS owner FROM jobs j JOIN members m ON m.user_id = j.user_id WHERE j.wake = 1').toArray();
     for (const j of jobs) {
@@ -1727,10 +1853,10 @@ export class ProjectDO extends DurableObject<unknown> {
     if (!chat) return;
     const dup = this.sql.exec<{ id: string }>("SELECT id FROM dispatches WHERE job_id = ? AND task = ? AND status IN ('pending', 'running')", job.id, task).toArray()[0];
     if (dup) return;
-    const now = Date.now();
+    const now = this.clock();
     this.sql.exec(
       "INSERT INTO dispatches(id, user_id, job_id, session, cwd, task, text, status, result, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', '', ?, ?)",
-      `d_${crypto.randomUUID().slice(0, 8)}`, job.user_id, job.id, chat.session, chat.cwd, task, clip(text, 2000), now, now,
+      `d_${this.uid().slice(0, 8)}`, job.user_id, job.id, chat.session, chat.cwd, task, clip(text, 2000), now, now,
     );
     this.broadcast('jobs');
   }
@@ -1740,7 +1866,7 @@ export class ProjectDO extends DurableObject<unknown> {
     this.need(actor, 'member');
     const d = this.sql.exec<DispatchRow>('SELECT * FROM dispatches WHERE id = ? AND user_id = ?', id, actor.userId).toArray()[0];
     if (!d || d.status !== 'pending') throw new BatonError('That run was already taken.', 409);
-    this.sql.exec("UPDATE dispatches SET status = 'running', updated_at = ? WHERE id = ?", Date.now(), id);
+    this.sql.exec("UPDATE dispatches SET status = 'running', updated_at = ? WHERE id = ?", this.clock(), id);
     this.broadcast('jobs');
     return { ok: true };
   }
@@ -1748,7 +1874,7 @@ export class ProjectDO extends DurableObject<unknown> {
   async finishDispatch(actor: Actor, id: string, b: { status?: string; result?: string }) {
     this.need(actor, 'member');
     const status = ['done', 'failed', 'skipped'].includes(b.status ?? '') ? String(b.status) : 'done';
-    this.sql.exec('UPDATE dispatches SET status = ?, result = ?, updated_at = ? WHERE id = ? AND user_id = ?', status, clip(b.result ?? '', 600), Date.now(), id, actor.userId);
+    this.sql.exec('UPDATE dispatches SET status = ?, result = ?, updated_at = ? WHERE id = ? AND user_id = ?', status, clip(b.result ?? '', 600), this.clock(), id, actor.userId);
     this.broadcast('jobs');
     return { ok: true };
   }
@@ -1805,6 +1931,56 @@ export class ProjectDO extends DurableObject<unknown> {
   private formatTask(t: { id: string; title: string; status: string; assignee: string; area: string }) {
     return `- ${t.id} [${t.status}] ${clip(t.title, 140)}${t.assignee ? ` · ${t.assignee}` : ''}${t.area ? ` · area ${t.area}` : ''}`;
   }
+}
+
+// ---- Which methods change data, and when (a task "list" reads, an "add" writes).
+type WriteTest = (args: unknown[]) => boolean;
+const always: WriteTest = () => true;
+const actionOf = (args: unknown[]) => (args[0] as { action?: string } | undefined)?.action ?? '';
+const OP_METHODS: Record<string, WriteTest> = {
+  write: always,
+  status: always,
+  lock: always,
+  post: always,
+  task: (a) => !['list', 'get'].includes(actionOf(a)),
+  board: (a) => actionOf(a) !== 'list',
+  skill: (a) => actionOf(a) === 'put',
+  setTagColor: always,
+  setBackground: always,
+  saveJob: always,
+  deleteJob: always,
+  setChatJob: always,
+  setWakeOpt: always,
+  wake: always,
+  claimWake: always,
+  finishWake: always,
+  claimDispatch: always,
+  finishDispatch: always,
+  addImage: always,
+};
+type Method = (this: ProjectDO, ...a: unknown[]) => Promise<unknown>;
+const OP_ORIGINALS: Record<string, Method> = {};
+{
+  const proto = ProjectDO.prototype as unknown as Record<string, Method>;
+  for (const [name, isWrite] of Object.entries(OP_METHODS)) {
+    const orig = proto[name];
+    if (!orig) throw new Error(`ProjectDO has no method ${name}`);
+    OP_ORIGINALS[name] = orig;
+    proto[name] = async function (this: ProjectDO, actor: unknown, ...args: unknown[]) {
+      if (!isWrite(args)) return orig.call(this, actor, ...args);
+      return (await this.runOp(name, actor as Actor, args)).result;
+    };
+  }
+}
+
+/** What the log keeps of an operation's arguments: big picture data stays out (it has its own store). */
+function storableArgs(method: string, args: unknown[]): unknown[] {
+  if (method !== 'addImage' && method !== 'setBackground') return args;
+  return args.map((a) => (a && typeof a === 'object' && 'data' in a ? { ...(a as object), data: null } : a));
+}
+
+function readableError(e: unknown): string {
+  return String((e as Error)?.message ?? e).replace(/^E\d{3}:/, '');
 }
 
 function cleanPath(raw: string): string {
