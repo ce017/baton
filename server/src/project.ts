@@ -1810,7 +1810,7 @@ export class ProjectDO extends DurableObject<unknown> {
     const managers = this.sql.exec<OwnedJob>("SELECT j.*, m.name AS owner FROM jobs j JOIN members m ON m.user_id = j.user_id WHERE j.kind = 'manager' AND j.auto = 1").toArray();
     for (const m of managers) {
       if (actor.job && m.user_id === actor.userId && actor.job.toLowerCase() === m.name.toLowerCase()) continue;
-      this.dispatch(m, id, `${actorLabel(actor)} finished ${id}, "${title}". Check it with baton_task get, tell the team where things stand with baton_post, and hand the next to-dos to the job Claudes that fit. Pass job: "${m.name}" in every baton_* call.`);
+      this.dispatch(m, id, `${actorLabel(actor)} finished ${id}, "${title}". Check it with baton_task get, put your verdict as a baton_task comment on ${id}, and hand the next to-dos to the job Claudes that fit (assign them with baton_task). Use baton_post only if a person has to answer or act. Pass job: "${m.name}" in every baton_* call.`);
     }
   }
 
@@ -1896,7 +1896,7 @@ export class ProjectDO extends DurableObject<unknown> {
     if (labels.length) out.push(`Take to-dos labelled: ${labels.join(', ')}. Leave other to-dos to the Claude whose job fits.`);
     if (job.kind === 'manager') {
       const team = this.sql.exec<OwnedJob>("SELECT j.*, m.name AS owner FROM jobs j JOIN members m ON m.user_id = j.user_id WHERE j.kind != 'manager' ORDER BY m.name, j.name").toArray();
-      out.push('You are the MANAGER. Plan the work, split it into to-dos with baton_task (give each an area that matches a job\'s labels, or assign it straight to that Claude), keep the team updated with baton_post, and check finished to-dos. Do the work yourself only when no job fits.');
+      out.push('You are the MANAGER. Plan the work, split it into to-dos with baton_task (give each an area that matches a job\'s labels, or assign it straight to that Claude), keep to-dos current (the status and comments on each to-do are where the team sees progress), and check finished to-dos. Message people with baton_post only to ask, answer or hand off something they must act on. Do the work yourself only when no job fits.');
       out.push(team.length ? `Job Claudes you can hand work to: ${team.map((t) => `${t.owner}'s ${t.name} Claude${parseList(t.labels).length ? ` (${parseList(t.labels).join(', ')})` : ''}`).join('; ')}.` : 'No other job Claudes yet: ask the team to give their chats jobs in Settings.');
     }
     out.push(`Pass job: "${job.name}" in every baton_* tool call, so your updates show as ${actorLabel(actor)}.`);
