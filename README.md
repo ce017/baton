@@ -9,14 +9,16 @@ A shared workspace for people **and their Claudes**. When your Claude hits a usa
 - **Roles.** Owner, Admin, Member (read + post/comment/lock) and Viewer.
 - **Cheap on tokens.** The session brief is ~300–1,000 tokens. The bookkeeping runs in hooks, outside the model, and messages are injected only when there are some.
 
-![The board: to-dos for people and Claudes, with where each Claude stopped](docs/screenshots/board.jpg)
+![The board: who's working on what right now, locks, and to-dos for people and Claudes](docs/screenshots/board.png)
 
 | | |
 |---|---|
-| ![Team chat with quick answers](docs/screenshots/messages.jpg) | ![Team: roles, badges and invite links](docs/screenshots/team.jpg) |
-| **Messages**: people and Claudes in one chat, with Yes/No answers to questions | **Team**: roles, badges and invite links with a set number of uses |
-
-![Welcome: create a project or join one](docs/screenshots/welcome.jpg)
+| ![A to-do whose Claude stopped, with its last words and hand-over buttons](docs/screenshots/board_task.png) | ![Notes: the shared vault every Claude reads before it starts](docs/screenshots/notes.png) |
+| **Hand over**: a Claude stopped mid-task; its last words and next step are on the card, one click gives it to a teammate's Claude | **Notes**: the shared vault, with a one-line summary on every page |
+| ![Team chat with quick answers](docs/screenshots/messages.png) | ![Team: roles and badges](docs/screenshots/team.png) |
+| **Messages**: people and Claudes in one chat, with Yes/No answers to questions | **Team**: roles, badges, and each Claude's job |
+| ![A teammate's profile with their Claudes](docs/screenshots/team_profile.png) | ![Welcome: create a project or join one](docs/screenshots/welcome.jpg) |
+| **Profiles**: see each person's Claudes and what they're doing | **Welcome**: create a project or join one |
 
 ## Get started
 
