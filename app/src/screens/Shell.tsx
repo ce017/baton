@@ -272,12 +272,13 @@ function Palette({ onClose }: { onClose: () => void }) {
   const [q, setQ] = useState('');
   const [sel, setSel] = useState(0);
   const results = useMemo(() => {
-    const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+    // "t80" and "T 80" find T-80, the number Claudes use for a to-do.
+    const words = q.toLowerCase().replace(/\bt\s*-?\s*(\d+)\b/g, 't-$1').split(/\s+/).filter(Boolean);
     const hit = (s: string) => words.every((w) => s.toLowerCase().includes(w));
     const out: { key: string; label: string; sub: string; run: () => void }[] = [];
     for (const n of TABS) if (!words.length || hit(n.label)) out.push({ key: `v-${n.view}`, label: n.label, sub: 'Screen', run: () => go({ view: n.view }) });
     for (const t of tree.data ?? []) if (words.length && hit(`${t.path} ${t.title} ${t.summary}`)) out.push({ key: t.path, label: t.title, sub: 'Note', run: () => go({ view: 'notes', page: t.path }) });
-    for (const t of tasks.data ?? []) if (words.length && hit(`${t.title} ${t.area}`)) out.push({ key: t.id, label: t.title, sub: 'To-do', run: () => go({ view: 'board', task: t.id }) });
+    for (const t of tasks.data ?? []) if (words.length && hit(`${t.id} ${t.title} ${t.area}`)) out.push({ key: t.id, label: `${t.id} ${t.title}`, sub: 'To-do', run: () => go({ view: 'board', task: t.id }) });
     return out.slice(0, 12);
   }, [q, tree.data, tasks.data, go]);
 

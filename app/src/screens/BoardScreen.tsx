@@ -465,7 +465,7 @@ function Card({ task: t, agent, now, nameOf, selected, dragging }: { task: Task;
   const stopped = agent && t.status === 'doing' && isStopped(agent, now);
   return (
     <div className={`tcard2 ${selected ? 'sel' : ''} ${dragging ? 'dragging' : ''} ${t.status === 'done' ? 'isdone' : ''}`}>
-      <div className="t">{t.title}</div>
+      <div className="t"><span className="tid">{t.id}</span>{t.title}</div>
       <div className="meta2">
         {tagsOf(t.area).slice(0, 3).map((tag) => <span key={tag} className={`lbl ${tone(tag)}`}>{tag.length > 18 ? `${tag.slice(0, 17)}…` : tag}</span>)}
         {tagsOf(t.area).length > 3 && <span className="faint" style={{ fontSize: 11.5 }}>+{tagsOf(t.area).length - 3}</span>}
@@ -548,6 +548,7 @@ function TaskPanel({ task, agent, helpers, onHandOver, nameOf }: { task: Task; a
 
   return (
     <>
+      <div className="tid big" title="Claudes call this to-do by this number">{task.id}</div>
       <textarea className="input" rows={2} style={{ fontSize: 17, fontWeight: 600, marginBottom: 14, resize: 'none' }} value={title} disabled={!editable} onChange={(e) => setTitle(e.target.value)} onBlur={() => title.trim() && title !== task.title && save({ title })} />
       <div className="kv">
         <span className="k">Status</span>
